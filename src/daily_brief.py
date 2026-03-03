@@ -18,45 +18,58 @@ from email_template import generate_email_html
 
 def get_proton_bridge_smtp():
     """Get Proton Bridge SMTP credentials from encrypted file."""
-    # Using the proton-bridge-email skill pattern
-    credentials_file = Path.home() / "clawd" / "secrets" / "proton_smtp.age"
+    credentials_file = Path.home() / "clawd" / "secrets" / "proton.env.age"
+    key_file = Path.home() / ".config" / "age" / "keys.txt"
     
     if not credentials_file.exists():
         raise FileNotFoundError(
             f"Proton Bridge credentials not found at {credentials_file}\n"
-            "Please encrypt credentials with age and store at this location."
+            "Expected: ~/clawd/secrets/proton.env.age"
         )
     
-    # Decrypt with age (assumes age key is available)
+    if not key_file.exists():
+        raise FileNotFoundError(
+            f"Age key not found at {key_file}\n"
+            "Expected: ~/.config/age/keys.txt"
+        )
+    
+    # Decrypt with age
     try:
         result = subprocess.run(
-            ["age", "--decrypt", str(credentials_file)],
+            ["age", "-d", "-i", str(key_file), str(credentials_file)],
             capture_output=True,
             text=True,
             check=True
         )
         
-        lines = result.stdout.strip().split('\n')
+        # Parse env-style config
         config = {}
-        for line in lines:
-            if '=' in line:
-                key, value = line.split('=', 1)
-                config[key.strip()] = value.strip()
+        for line in result.stdout.strip().split('\n'):
+            line = line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split('=', 1)
+            config[key.strip()] = value.strip()
+        
+        smtp_user = config.get('PROTON_BRIDGE_USER') or config.get('PROTON_EMAIL')
+        from_email = config.get('PROTON_EMAIL') or smtp_user
         
         return {
-            'host': config.get('SMTP_HOST', 'localhost'),
+            'host': config.get('SMTP_HOST', '127.0.0.1'),
             'port': int(config.get('SMTP_PORT', 1025)),
-            'user': config.get('SMTP_USER'),
-            'password': config.get('SMTP_PASSWORD'),
-            'from_email': config.get('FROM_EMAIL')
+            'user': smtp_user,
+            'password': config.get('PROTON_BRIDGE_PASS'),
+            'from_email': from_email,
+            'security': (config.get('SMTP_SECURITY') or '').upper()
         }
     
     except subprocess.CalledProcessError as e:
-        raise RuntimeError(f"Failed to decrypt Proton Bridge credentials: {e}")
+        raise RuntimeError(f"Failed to decrypt Proton Bridge credentials: {e.stderr}")
 
 
 def send_email(to_email: str, subject: str, html_body: str, smtp_config: dict = None):
     """Send HTML email via SMTP."""
+    import ssl
     
     if smtp_config is None:
         smtp_config = get_proton_bridge_smtp()
@@ -66,19 +79,41 @@ def send_email(to_email: str, subject: str, html_body: str, smtp_config: dict = 
     msg['From'] = smtp_config['from_email']
     msg['To'] = to_email
     
-    # Attach HTML body
+    # Add plain text fallback
+    text_part = MIMEText("This email requires HTML support to display properly.", 'plain')
     html_part = MIMEText(html_body, 'html')
+    msg.attach(text_part)
     msg.attach(html_part)
     
-    # Send via SMTP
+    # Bridge uses local cert; allow unverified for localhost
+    local_ctx = ssl._create_unverified_context()
+    sec = smtp_config.get('security', '')
+    
     try:
-        with smtplib.SMTP(smtp_config['host'], smtp_config['port']) as server:
-            if smtp_config.get('password'):
-                server.starttls()
-                server.login(smtp_config['user'], smtp_config['password'])
-            
-            server.send_message(msg)
-            print(f"✅ Email sent to {to_email}")
+        if "SSL" in sec and "START" not in sec:
+            # Direct SSL
+            with smtplib.SMTP_SSL(smtp_config['host'], smtp_config['port'], 
+                                   context=local_ctx, timeout=30) as server:
+                if smtp_config.get('password'):
+                    server.login(smtp_config['user'], smtp_config['password'])
+                server.send_message(msg)
+        elif "START" in sec:
+            # STARTTLS
+            with smtplib.SMTP(smtp_config['host'], smtp_config['port'], timeout=30) as server:
+                server.ehlo()
+                server.starttls(context=local_ctx)
+                server.ehlo()
+                if smtp_config.get('password'):
+                    server.login(smtp_config['user'], smtp_config['password'])
+                server.send_message(msg)
+        else:
+            # Plain SMTP (no TLS)
+            with smtplib.SMTP(smtp_config['host'], smtp_config['port'], timeout=30) as server:
+                if smtp_config.get('password'):
+                    server.login(smtp_config['user'], smtp_config['password'])
+                server.send_message(msg)
+        
+        print(f"✅ Email sent to {to_email}")
     
     except Exception as e:
         raise RuntimeError(f"Failed to send email: {e}")
