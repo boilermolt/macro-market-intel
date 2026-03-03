@@ -163,6 +163,14 @@ class MarketDB:
             cursor.execute("SELECT * FROM assets WHERE symbol = ?", (symbol,))
             row = cursor.fetchone()
             return dict(row) if row else None
+    
+    def get_all_assets(self) -> List[Asset]:
+        """Get all assets."""
+        with sqlite3.connect(self.db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            cursor = conn.cursor()
+            cursor.execute("SELECT id, symbol, name, sector, asset_class, exchange, watchlist FROM assets ORDER BY symbol")
+            return [Asset(**dict(row)) for row in cursor.fetchall()]
 
 
 def main():
